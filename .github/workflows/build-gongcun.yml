@@ -1,0 +1,200 @@
+name: Build GongCun (arm64-v8a)
+
+# Fork-only workflow: builds upstream v2rayNG (after a manual upstream sync)
+# as a second, co-installable app:
+#   applicationId  com.v2ray.ang.gongcun   (original: com.v2ray.ang)
+#   launcher label v2rayNG-GongCun
+#   ABI            arm64-v8a only, Playstore flavor, release build
+# Signing is fixed via the APP_KEYSTORE_* / APP_KEY_* repository secrets (the
+# same names upstream build.yml uses). If they are not configured yet, this
+# workflow generates a keystore for this run and uploads it as the artifact
+# "gongcun-signing-keystore-BACKUP" so it can be saved as the secrets;
+# otherwise every build would be signed differently and could not overwrite
+# the installed app. See docs/GONGCUN_BUILD.md.
+#
+# Tool versions below mirror .github/workflows/build.yml; when upstream bumps
+# them there, bump them here too (the patch script does not touch this file).
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional: also publish a GitHub prerelease with this tag (e.g. v2.4.10-gongcun1). Leave empty for artifact-only builds.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: '30.0.16248370'
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+      with:
+        submodules: 'recursive'
+        fetch-depth: '0'
+        persist-credentials: false
+
+    - name: Apply GongCun patch (package rename etc.)
+      run: python3 scripts/apply-gongcun-patch.py
+
+    - name: Setup Android SDK
+      uses: android-actions/setup-android@v4
+      with:
+        log-accepted-android-sdk-licenses: false
+        cmdline-tools-version: '14742923'
+        packages: 'platforms;android-37.1 build-tools;37.0.0 platform-tools'
+
+    - name: Install NDK
+      run: |
+        echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+          --channel=0 \
+          --install "ndk;$NDK_VERSION"
+        echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> $GITHUB_ENV
+
+    - name: Restore cached libhevtun
+      id: cache-libhevtun-restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/libs
+        key: libhevtun-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('.git/modules/hev-socks5-tunnel/HEAD') }}-${{ hashFiles('compile-hevtun.sh') }}
+
+    - name: Build libhevtun
+      if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
+      run: |
+        bash compile-hevtun.sh
+
+    - name: Save libhevtun
+      if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/libs
+        key: libhevtun-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('.git/modules/hev-socks5-tunnel/HEAD') }}-${{ hashFiles('compile-hevtun.sh') }}
+
+    - name: Copy libhevtun
+      run: |
+        cp -r ${{ github.workspace }}/libs ${{ github.workspace }}/V2rayNG/app
+
+    - name: Fetch AndroidLibXrayLite tag
+      run: |
+        pushd AndroidLibXrayLite
+        if ! CURRENT_TAG=$(git describe --tags --exact-match 2>/dev/null); then
+          echo "::error::AndroidLibXrayLite is at $(git rev-parse --short HEAD), which is not a tagged release, so there is no aar that matches it. Tag and release it first."
+          exit 1
+        fi
+        echo "Current tag in this repo: $CURRENT_TAG"
+        echo "CURRENT_TAG=$CURRENT_TAG" >> $GITHUB_ENV
+        popd
+
+    - name: Download libv2ray
+      uses: robinraju/release-downloader@v1.13
+      with:
+        repository: '2dust/AndroidLibXrayLite'
+        tag: ${{ env.CURRENT_TAG }}
+        fileName: 'libv2ray.aar'
+        out-file-path: V2rayNG/app/libs/
+
+    - name: Setup Java
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: '21'
+
+    - name: Prepare fixed signing keystore
+      id: signing
+      env:
+        APP_KEYSTORE_BASE64: ${{ secrets.APP_KEYSTORE_BASE64 }}
+        APP_KEYSTORE_PASSWORD: ${{ secrets.APP_KEYSTORE_PASSWORD }}
+        APP_KEYSTORE_ALIAS: ${{ secrets.APP_KEYSTORE_ALIAS }}
+        APP_KEY_PASSWORD: ${{ secrets.APP_KEY_PASSWORD }}
+      run: |
+        if [ -n "$APP_KEYSTORE_BASE64" ]; then
+          printf '%s' "$APP_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/android_keystore.jks"
+          {
+            echo "SIGNING_STORE_FILE=$RUNNER_TEMP/android_keystore.jks"
+            echo "SIGNING_STORE_PASSWORD=$APP_KEYSTORE_PASSWORD"
+            echo "SIGNING_KEY_ALIAS=$APP_KEYSTORE_ALIAS"
+            echo "SIGNING_KEY_PASSWORD=$APP_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+          echo "mode=secret" >> "$GITHUB_OUTPUT"
+          echo "Using fixed signing keystore from repository secrets (APP_KEYSTORE_*)."
+        else
+          keytool -genkeypair -keystore "$RUNNER_TEMP/android_keystore.jks" \
+            -alias gongcun -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass gongcun-store -keypass gongcun-key \
+            -dname "CN=v2rayNG-GongCun, O=GongCun, C=US" -storetype PKCS12
+          {
+            echo "SIGNING_STORE_FILE=$RUNNER_TEMP/android_keystore.jks"
+            echo "SIGNING_STORE_PASSWORD=gongcun-store"
+            echo "SIGNING_KEY_ALIAS=gongcun"
+            echo "SIGNING_KEY_PASSWORD=gongcun-key"
+          } >> "$GITHUB_ENV"
+          echo "mode=generated" >> "$GITHUB_OUTPUT"
+          echo "::warning::No APP_KEYSTORE_* secrets configured: generated a throwaway keystore for this run. Download the 'gongcun-signing-keystore-BACKUP' artifact, save it, and create the four signing secrets from it, otherwise the next build gets a NEW signature and cannot overwrite-install. See docs/GONGCUN_BUILD.md."
+        fi
+
+    - name: Build arm64-v8a release APK
+      run: |
+        cd ${{ github.workspace }}/V2rayNG
+        echo "sdk.dir=${ANDROID_HOME}" > local.properties
+        chmod 755 gradlew
+        ./gradlew assemblePlaystoreRelease \
+          -PABI_FILTERS=arm64-v8a \
+          -PNDK_VERSION="$NDK_VERSION" \
+          -Pandroid.injected.signing.store.file="$SIGNING_STORE_FILE" \
+          -Pandroid.injected.signing.store.password="$SIGNING_STORE_PASSWORD" \
+          -Pandroid.injected.signing.key.alias="$SIGNING_KEY_ALIAS" \
+          -Pandroid.injected.signing.key.password="$SIGNING_KEY_PASSWORD"
+
+    - name: Verify APK (package name, native libs, signature)
+      run: |
+        APK=$(find "${{ github.workspace }}/V2rayNG/app/build/outputs/apk" -name '*.apk' | head -n 1)
+        echo "Built APK: $APK"
+        ls -lh "$APK"
+        "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$APK" | head -n 3
+        echo "--- native libraries (must list all three) ---"
+        unzip -l "$APK" | grep -E 'lib/arm64-v8a/(libhev-socks5-tunnel|libhevsockstun|libgojni)\.so'
+        echo "--- signing certificate (must stay identical across builds) ---"
+        "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$APK" | head -n 5
+
+    - name: Upload arm64-v8a APK
+      uses: actions/upload-artifact@v7
+      with:
+        name: v2rayNG-GongCun-arm64-v8a
+        path: ${{ github.workspace }}/V2rayNG/app/build/outputs/apk/playstore/release/*.apk
+        retention-days: 30
+
+    - name: Upload generated signing keystore (BACKUP - save it!)
+      if: steps.signing.outputs.mode == 'generated'
+      uses: actions/upload-artifact@v7
+      with:
+        name: gongcun-signing-keystore-BACKUP
+        path: ${{ runner.temp }}/android_keystore.jks
+        retention-days: 90
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    if: inputs.release_tag != ''
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: v2rayNG-GongCun-arm64-v8a
+          path: release-apk
+
+      - name: Publish prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: v2rayNG-GongCun ${{ inputs.release_tag }}
+          prerelease: true
+          files: release-apk/*.apk
