@@ -124,6 +124,25 @@ cd V2rayNG && ./gradlew assemblePlaystoreRelease -PABI_FILTERS=arm64-v8a \
 注意：补丁脚本会直接改工作区文件，在本地仓库验证后请 `git checkout -- <Files>`
 还原（`scripts/`、`docs/` 等新增文件不受影响）。
 
+## 自定义多共存版工作流（Build GongCun Custom）
+
+仓库里另有第三个独立入口「GongCun 自定义版（多共存）」
+（`.github/workflows/build-gongcun-custom.yml`，中文注释详细），
+不影响 Prerelease / Latest 两个旧入口。触发时可填：
+
+- 显示版本 `version_name`：如 `2.4.11-test`。留空 = 上游版本。
+- 包名 `package_name`：如 `com.v2ray.ang.life`。留空 = 随机生成
+  `com.v2ray.ang.r<8位随机数>`。严禁用原版包名 `com.v2ray.ang`（会报错中止）。
+- 桌面名称 `app_label`：如 `地下室`。留空 = 随机 `v2rayNG-<6位数字>`。
+- 安装版本号基础值 `version_code`：实际安装码 = 4000000 + 该值。
+  留空 = 按时间自动递增（避免降级拦截）；手填必须大于已装版本。
+- 发布标签 `release_tag`：留空 = `custom-<包名>-v<版本>`。
+
+关键规则：随机包名每次都是新 app，想覆盖升级必须复用上次的包名和更高的
+安装码；签名复用同一组 secrets，同包名之间可覆盖、不同包名共存。
+APK 文件名为 `v2rayNG-GongCun-v<版本>-<包名>-<桌面名称>-arm64-v8a.apk`，
+以 prerelease 直链发布在对应 tag 下。
+
 ## 常见问题
 
 - **安装提示签名不一致 / INSTALL_FAILED_UPDATE_INCOMPATIBLE**：手机上现装的那一版
