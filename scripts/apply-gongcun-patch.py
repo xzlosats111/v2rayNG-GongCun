@@ -146,11 +146,19 @@ MARKER = "GongCun fork: upstream updater disabled"
 def patch_updater(text: str, rel: str) -> str:
     if MARKER in text:
         return text
+    if "import com.v2ray.ang.BuildConfig" not in text:
+        fail(f"{rel}: BuildConfig import not found; upstream changed this file")
     anchor = (r'(suspend fun checkForUpdate\(includePreRelease: Boolean = false\)'
               r': CheckUpdateResult = withContext\(Dispatchers\.IO\) \{)')
+    # NOT an unconditional return: that would make the rest of the body
+    # unreachable, and Kotlin then drops the null-check smart cast on
+    # `latestRelease`, failing compilation (observed in CI run 53167332169).
+    # A runtime package-id guard keeps the following code reachable.
     repl = (r'\1\n        // ' + MARKER + r': upstream releases target the original '
             r'package id and must never be offered here.\n'
-            r'        return@withContext CheckUpdateResult(hasUpdate = false)')
+            r'        if (BuildConfig.APPLICATION_ID == "' + NEW_ID + r'") {\n'
+            r'            return@withContext CheckUpdateResult(hasUpdate = false)\n'
+            r'        }')
     return sub_once(anchor, repl, text, rel, "checkForUpdate")
 
 
