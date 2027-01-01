@@ -30,6 +30,7 @@ name: GongCun 自定义版（多共存）
 # 产物：Release(prerelease) 直链 APK + Actions 工件(同名 zip 备份)，
 # 文件名包含版本、包名、桌面名称，一看就知道是哪一份：
 #   v2rayNG-GongCun-v<显示版本>-<包名>-<桌面名称>-arm64-v8a.apk
+# （桌面名称含中文时，文件名段改为其编码短码，包内桌面名仍是中文原名）
 # ============================================================
 
 on:
@@ -418,7 +419,12 @@ jobs:
         PARAM_PACKAGE: ${{ steps.param.outputs.package_name }}
         PARAM_LABEL: ${{ steps.param.outputs.app_label }}
       run: |
-        LABEL_FS=$(printf %s "$PARAM_LABEL" | tr ' ' '_')
+        LABEL_FS=$(printf %s "$PARAM_LABEL" | tr ' ' '_' | LC_ALL=C tr -cd 'A-Za-z0-9._-')
+        # 桌面名称是纯中文时上面会清空，改用其 UTF-8 编码前16位十六进制作短码
+        # （GitHub Release 资产名不支持中文，会被压成点号；包内桌面名不受影响）
+        if [ -z "$LABEL_FS" ] || ! printf %s "$LABEL_FS" | grep -qE '[A-Za-z0-9]'; then
+          LABEL_FS="x$(printf %s "$PARAM_LABEL" | od -An -tx1 | tr -d ' \n' | cut -c1-16)"
+        fi
         APK_NAME="v2rayNG-GongCun-v${PARAM_VERSION_NAME}-${PARAM_PACKAGE}-${LABEL_FS}-arm64-v8a.apk"
         if [ "$(printf %s "$APK_NAME" | wc -c)" -gt 220 ]; then
           echo "::error::生成的 APK 文件名过长（>220字节），请缩短桌面名称或包名：$APK_NAME"; exit 1
