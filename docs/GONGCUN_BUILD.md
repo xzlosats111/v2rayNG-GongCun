@@ -75,6 +75,10 @@ Android 覆盖安装要求：包名相同 + 签名证书相同（且 versionCode
 
 ## 日常编译（同步上游之后也是这几步）
 
+> 工作流文件必须在默认分支 master 上才能运行/触发。首次使用时，先把
+> `arena/0bd722ad-v2rayng-gongcun` 分支合并到 master（在 fork 首页创建 PR 并合并）。
+> fork 第一次用 Actions 时，Actions 页面可能要求先点启用。
+
 1. （同步上游后）确认本 fork 的 master 是最新上游代码（见下一节）。
 2. GitHub 仓库 → Actions → 「Build GongCun (arm64-v8a)」→ Run workflow。
 3. 构建完成后下载工件 `v2rayNG-GongCun-arm64-v8a`，解压得到 APK，
