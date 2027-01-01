@@ -6,9 +6,8 @@ on:
       release_tag:
         required: false
         type: string
-  push:
-    branches:
-      - master
+  # GongCun fork: no push trigger. Pushing master must not fire the upstream
+  # (original package id) build; use build-gongcun.yml instead.
 
 permissions:
   contents: read
