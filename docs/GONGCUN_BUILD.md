@@ -140,7 +140,8 @@ cd V2rayNG && ./gradlew assemblePlaystoreRelease -PABI_FILTERS=arm64-v8a \
 
 关键规则：随机包名每次都是新 app，想覆盖升级必须复用上次的包名和更高的
 安装码；签名复用同一组 secrets，同包名之间可覆盖、不同包名共存。
-APK 文件名为 `v2rayNG-GongCun-v<版本>-<包名>-<桌面名称>-arm64-v8a.apk`，
+APK 文件名为 `v2rayNG-GongCun-v<版本>-<包名>-<桌面名称>-arm64-v8a.apk`
+（桌面名称含中文时文件名段用其编码短码，包内桌面名仍为中文），
 以 prerelease 直链发布在对应 tag 下。
 
 ## 常见问题
