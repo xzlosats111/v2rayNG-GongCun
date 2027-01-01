@@ -1,0 +1,483 @@
+name: GongCun 自定义版（多共存）
+
+# ============================================================
+# 【这是独立的新工作流，不影响 Prerelease / Latest 两个旧入口】
+#
+# 用途：按你填的参数，编译一份「可与原版、与其他自定义版在同一手机上
+# 共存安装」的 GongCun APK（仅 arm64-v8a）。
+#
+# 四个可填参数（触发时填写，全都不填也能直接运行）：
+#   1. 显示版本 version_name —— 例：2.4.10、2.4.11-test。不填 = 用上游版本。
+#   2. 包名 package_name —— 例：com.v2ray.ang.life。不填 = 随机生成
+#      com.v2ray.ang.r<8位随机数>，保证不会和原版（com.v2ray.ang）冲突。
+#      注意：填了 com.v2ray.ang（原版包名）会直接报错中止，严禁用原版包名，
+#      否则签名对不上、装不上还会覆盖干扰原版。
+#   3. 桌面名称 app_label —— 手机桌面图标下显示的名字，例：地下室、
+#      备用线路。不填 = 随机生成 v2rayNG-<6位随机数>。
+#      最长 24 个字符，不能包含 < > & " ' / \ : * ? | 等符号。
+#   4. 安装版本号 version_code —— 决定能不能覆盖安装已装版本的关键：
+#      实际安装码 = 4000000 + 你填的值。不填 = 自动生成一个随时间递增的
+#      大数字，保证高于你装过的任何一版，避免「版本回退」拦截。
+#      手填时必须大于已安装那一版的安装码，否则会被系统拒绝（降级拦截）。
+#
+# 【重要】随机包名只对本次构建有效：每次留空都会生成一个全新包名，
+# 等于在手机上多装一个新 app，数据不互通。想后续覆盖升级同一个 app，
+# 必须把上次运行输出的包名抄下来，下次手动填进 package_name。
+# 同理桌面名称留空每次随机，下次运行请手动填回想要的名字。
+#
+# 签名：复用仓库 secrets 里的固定 keystore（与两个旧入口同一把），
+# 所以同包名重新构建可覆盖安装；不同包名之间互不影响、可以共存。
+# 产物：Release(prerelease) 直链 APK + Actions 工件(同名 zip 备份)，
+# 文件名包含版本、包名、桌面名称，一看就知道是哪一份：
+#   v2rayNG-GongCun-v<显示版本>-<包名>-<桌面名称>-arm64-v8a.apk
+# ============================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: '【显示版本】留空=用上游版本；可填如 2.4.10、2.4.11-test（只允许字母数字 . _ -）'
+        required: false
+        type: string
+      package_name:
+        description: '【包名】留空=随机生成 com.v2ray.ang.r<随机数>；可填如 com.v2ray.ang.life。严禁填 com.v2ray.ang（原版）'
+        required: false
+        type: string
+      app_label:
+        description: '【桌面名称】留空=随机生成 v2rayNG-<随机数>；可填如 地下室（最长24字，不能带特殊符号）'
+        required: false
+        type: string
+      version_code:
+        description: '【安装版本号】实际安装码=4000000+填写值；留空=自动递增（推荐，避免降级拦截）'
+        required: false
+        type: string
+      release_tag:
+        description: '【可选】自定义发布标签；留空=custom-<包名>-v<版本>（同参数重跑会覆盖同名资产）'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ steps.param.outputs.version_name }}
+      package_name: ${{ steps.param.outputs.package_name }}
+      app_label: ${{ steps.param.outputs.app_label }}
+      final_code: ${{ steps.param.outputs.final_code }}
+      artifact_name: ${{ steps.ver.outputs.artifact_name }}
+      apk_name: ${{ steps.ver.outputs.apk_name }}
+    env:
+      NDK_VERSION: '30.0.16248370'
+
+    steps:
+    - name: 【1】检出代码（含子模块）
+      uses: actions/checkout@v7
+      with:
+        submodules: 'recursive'
+        fetch-depth: '0'
+        persist-credentials: false
+
+    # ------------------------------------------------------------
+    # 【2】解析自定义参数：没填的包名/桌面名随机生成，没填的安装码自动递增
+    # ------------------------------------------------------------
+    - name: 【2】解析自定义参数（生成随机值并校验）
+      id: param
+      env:
+        IN_VERSION_NAME: ${{ inputs.version_name }}
+        IN_PACKAGE_NAME: ${{ inputs.package_name }}
+        IN_APP_LABEL: ${{ inputs.app_label }}
+        IN_VERSION_CODE: ${{ inputs.version_code }}
+      run: |
+        GRADLE_FILE=V2rayNG/app/build.gradle.kts
+        UP_VERSION=$(grep -oE 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' "$GRADLE_FILE" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+        UP_BASE=$(grep -oE 'versionCode[[:space:]]*=[[:space:]]*[0-9]+' "$GRADLE_FILE" | head -n 1 | grep -oE '[0-9]+$')
+
+        # -- 显示版本：没填就用上游版本；只允许字母、数字、点、下划线、连字符
+        VERSION_NAME="${IN_VERSION_NAME:-$UP_VERSION}"
+        case "$VERSION_NAME" in
+          ""|*[!A-Za-z0-9._-]*) echo "::error::显示版本不合法：[$VERSION_NAME]，只允许字母/数字/. /_ /-"; exit 1 ;;
+        esac
+
+        # -- 包名：没填就随机生成 com.v2ray.ang.r<8位十六进制随机数>
+        PACKAGE_NAME="$IN_PACKAGE_NAME"
+        if [ -z "$PACKAGE_NAME" ]; then
+          PACKAGE_NAME="com.v2ray.ang.r$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        fi
+        # 严禁用原版包名（会与已装原版冲突、签名不一致装不上）
+        case "$PACKAGE_NAME" in
+          com.v2ray.ang|com.v2ray.ang.fdroid)
+            echo "::error::包名不能与原版相同（com.v2ray.ang），请换一个子包名，如 com.v2ray.ang.life"; exit 1 ;;
+        esac
+        # 包名格式校验：小写字母开头的点分段，如 com.v2ray.ang.life
+        if ! [[ "$PACKAGE_NAME" =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]]; then
+          echo "::error::包名格式不对：[$PACKAGE_NAME]，正确格式示例：com.v2ray.ang.life（每段以小写字母开头，只含小写字母/数字/下划线，中间用点分隔）"; exit 1
+        fi
+
+        # -- 桌面名称：没填就随机生成 v2rayNG-<6位数字>
+        APP_LABEL="$IN_APP_LABEL"
+        if [ -z "$APP_LABEL" ]; then
+          APP_LABEL="v2rayNG-$(printf %06d $((RANDOM % 1000000)))"
+        fi
+        if [ "${#APP_LABEL}" -gt 24 ]; then
+          echo "::error::桌面名称太长（最长24个字符）：[$APP_LABEL]"; exit 1
+        fi
+        if printf %s "$APP_LABEL" | grep -qE '[<>&"'"'"'/\\:*?|]'; then
+          echo "::error::桌面名称含非法字符（不能有 < > & \" ' / \\ : * ? |）：[$APP_LABEL]"; exit 1
+        fi
+
+        # -- 安装版本号：实际安装码 = 4000000 + 基础码
+        #    手填优先；没填则用「上游基础码 + 当前分钟数」自动递增，
+        #    保证每次都比以前大，避免被系统以「版本回退」拦截。
+        if [ -n "$IN_VERSION_CODE" ]; then
+          case "$IN_VERSION_CODE" in
+            *[!0-9]*) echo "::error::安装版本号必须是纯数字：[$IN_VERSION_CODE]"; exit 1 ;;
+          esac
+          if [ "${#IN_VERSION_CODE}" -gt 9 ]; then
+            echo "::error::安装版本号太大（最多9位）：[$IN_VERSION_CODE]"; exit 1
+          fi
+          BASE_CODE=$((10#$IN_VERSION_CODE))
+        else
+          BASE_CODE=$((UP_BASE + $(date +%s) / 60))
+        fi
+        FINAL_CODE=$((4000000 + BASE_CODE))
+        if [ "$FINAL_CODE" -gt 2100000000 ]; then
+          echo "::error::实际安装码超过安卓上限 2100000000（基础码=$BASE_CODE），请填小一点"; exit 1
+        fi
+
+        {
+          echo "version_name=$VERSION_NAME"
+          echo "package_name=$PACKAGE_NAME"
+          echo "app_label=$APP_LABEL"
+          echo "base_code=$BASE_CODE"
+          echo "final_code=$FINAL_CODE"
+        } >> "$GITHUB_OUTPUT"
+
+        {
+          echo "## 本次自定义构建参数"
+          echo "- 显示版本：$VERSION_NAME"
+          echo "- 包名：$PACKAGE_NAME"
+          echo "- 桌面名称：$APP_LABEL"
+          echo "- 安装版本号（实际）：$FINAL_CODE （基础值 $BASE_CODE + 4000000）"
+          echo "- 覆盖规则：同一包名再次构建时，安装码必须 ≥ 已装版本才能覆盖"
+        } >> "$GITHUB_STEP_SUMMARY"
+        echo "参数解析完成：版本=$VERSION_NAME 包名=$PACKAGE_NAME 桌面名称=$APP_LABEL 实际安装码=$FINAL_CODE"
+
+    # ------------------------------------------------------------
+    # 【3】先打原来的 GongCun 补丁（改主包名/桌面名/快捷方式/禁更新检查等）
+    # ------------------------------------------------------------
+    - name: 【3】打上游 GongCun 基础补丁（仓库脚本）
+      run: python3 scripts/apply-gongcun-patch.py
+
+    # ------------------------------------------------------------
+    # 【4】把基础补丁改成你的参数：包名、桌面名称、显示版本、安装码
+    # ------------------------------------------------------------
+    - name: 【4】应用自定义参数到源码
+      env:
+        PARAM_PACKAGE: ${{ steps.param.outputs.package_name }}
+        PARAM_LABEL: ${{ steps.param.outputs.app_label }}
+        PARAM_VERSION_NAME: ${{ steps.param.outputs.version_name }}
+        PARAM_BASE_CODE: ${{ steps.param.outputs.base_code }}
+      run: |
+        python3 - <<'PYEOF'
+        import os, re
+        from pathlib import Path
+        from xml.sax.saxutils import escape
+
+        PKG = os.environ["PARAM_PACKAGE"]
+        LABEL = os.environ["PARAM_LABEL"]
+        VER = os.environ["PARAM_VERSION_NAME"]
+        BASE = os.environ["PARAM_BASE_CODE"]
+
+        def fail(msg):
+            raise SystemExit(f"::error::{msg}")
+
+        def sub(path, pattern, repl, what, count=1):
+            p = Path(path)
+            t = p.read_text(encoding="utf-8")
+            new, n = re.subn(pattern, repl, t, count=count)
+            if n < 1:
+                fail(f"{path}：找不到{what}（替换次数={n}），上游代码可能改版了，请检查本文件第4步的锚点")
+            p.write_text(new, encoding="utf-8")
+            print(f"已修改 {path}：{what}（{n} 处）")
+
+        # (1) build.gradle.kts：包名、显示版本、基础安装码
+        sub("V2rayNG/app/build.gradle.kts", r'applicationId\s*=\s*"com\.v2ray\.ang\.gongcun"', f'applicationId = "{PKG}"', "包名")
+        sub("V2rayNG/app/build.gradle.kts", r'versionName\s*=\s*"[^"]+"', f'versionName = "{VER}"', "显示版本")
+        sub("V2rayNG/app/build.gradle.kts", r'versionCode\s*=\s*[0-9]+', f"versionCode = {BASE}", "基础安装码")
+
+        # (2) 更新检查守卫：基础补丁用固定包名守卫，这里换成你的包名，
+        #     保证自定义包也不会弹「官方新版」去误装原版包。
+        sub("V2rayNG/app/src/main/java/com/v2ray/ang/handler/UpdateCheckerManager.kt",
+            re.escape('"com.v2ray.ang.gongcun"'), f'"{PKG}"', "更新检查守卫包名")
+
+        # (3) 强制 isXray()=true：上游用「包名前缀 com.v2ray.ang」判断是否走
+        #     Xray 核心配置，自定义包名若不匹配会误判走老 v2ray 路线，必须修正。
+        sub("V2rayNG/app/src/main/java/com/v2ray/ang/util/Utils.kt",
+            r'fun isXray\(\): Boolean = [^\n]+',
+            'fun isXray(): Boolean = true // GongCun Custom：自定义包名强制走 Xray 配置',
+            "isXray 强制为 true")
+
+        # (4) 桌面快捷方式的目标包名（targetClass 是 Kotlin 类名，不用改）
+        for path, old, new in [
+            ("V2rayNG/app/src/main/res/xml/shortcuts.xml", "com.v2ray.ang.gongcun", PKG),
+            ("V2rayNG/app/src/fdroid/res/xml/shortcuts.xml", "com.v2ray.ang.gongcun.fdroid", PKG + ".fdroid"),
+        ]:
+            p = Path(path)
+            t = p.read_text(encoding="utf-8")
+            if f'android:targetPackage="{old}"' not in t:
+                fail(f"{path}：找不到快捷方式目标包名 {old}")
+            p.write_text(t.replace(f'android:targetPackage="{old}"', f'android:targetPackage="{new}"'), encoding="utf-8")
+            print(f"已修改 {path}：快捷方式包名 -> {new}")
+
+        # (5) 桌面名称：替换所有语言包里的 app_name（缺失的语言自动回退默认包）
+        changed = 0
+        for p in sorted(Path("V2rayNG/app/src/main/res").glob("values*/strings.xml")):
+            t = p.read_text(encoding="utf-8")
+            new, n = re.subn(r'(<string name="app_name"[^>]*>)v2rayNG-GongCun(</string>)',
+                             r'\g<1>' + escape(LABEL) + r'\g<2>', t, count=1)
+            if n:
+                p.write_text(new, encoding="utf-8")
+                changed += 1
+        if changed == 0:
+            fail("所有 strings.xml 里都没找到 app_name，桌面名称没改成功")
+        print(f"已修改桌面名称：{changed} 个语言文件 -> {LABEL}")
+        print(f"自定义参数应用完成：包名={PKG} 桌面名称={LABEL} 显示版本={VER} 基础码={BASE}")
+        PYEOF
+
+    - name: 【5】安装 Android SDK
+      uses: android-actions/setup-android@v4
+      with:
+        log-accepted-android-sdk-licenses: false
+        cmdline-tools-version: '14742923'
+        packages: 'platforms;android-37.1 build-tools;37.0.0 platform-tools'
+
+    - name: 【6】安装 NDK（编译原生库用）
+      run: |
+        echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+          --channel=0 \
+          --install "ndk;$NDK_VERSION"
+        echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> $GITHUB_ENV
+
+    - name: 【7】恢复 HEV 原生库缓存（有缓存能省几分钟）
+      id: cache-libhevtun-restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/libs
+        key: libhevtun-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('.git/modules/hev-socks5-tunnel/HEAD') }}-${{ hashFiles('compile-hevtun.sh') }}
+
+    - name: 【8】编译 HEV 原生库（无缓存时执行）
+      if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
+      run: |
+        bash compile-hevtun.sh
+
+    - name: 【9】保存 HEV 原生库缓存
+      if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/libs
+        key: libhevtun-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('.git/modules/hev-socks5-tunnel/HEAD') }}-${{ hashFiles('compile-hevtun.sh') }}
+
+    - name: 【10】把 HEV 库拷贝进工程
+      run: |
+        cp -r ${{ github.workspace }}/libs ${{ github.workspace }}/V2rayNG/app
+
+    - name: 【11】确认 Xray 核心版本（必须停在已发布的 tag 上）
+      run: |
+        pushd AndroidLibXrayLite
+        if ! CURRENT_TAG=$(git describe --tags --exact-match 2>/dev/null); then
+          echo "::error::AndroidLibXrayLite 停在的提交没有对应已发布 tag，无法下载匹配的 libv2ray.aar，请先同步上游修正"
+          exit 1
+        fi
+        echo "当前 Xray 核心 tag：$CURRENT_TAG"
+        echo "CURRENT_TAG=$CURRENT_TAG" >> $GITHUB_ENV
+        popd
+
+    - name: 【12】下载 Xray 核心库 libv2ray.aar
+      uses: robinraju/release-downloader@v1.13
+      with:
+        repository: '2dust/AndroidLibXrayLite'
+        tag: ${{ env.CURRENT_TAG }}
+        fileName: 'libv2ray.aar'
+        out-file-path: V2rayNG/app/libs/
+
+    - name: 【13】安装 Java 21
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: '21'
+
+    # ------------------------------------------------------------
+    # 【14】签名：优先用仓库 secrets 里那把固定 keystore（与旧入口同一把，
+    # 所以同包名构建之间、以及与旧入口构建之间都能互相覆盖升级）。
+    # 没配 secrets 时才临时生成并上传备份工件——那种签名装一次就不能再更新。
+    # ------------------------------------------------------------
+    - name: 【14】准备固定签名（与旧入口共用同一把 keystore）
+      id: signing
+      env:
+        APP_KEYSTORE_BASE64: ${{ secrets.APP_KEYSTORE_BASE64 }}
+        APP_KEYSTORE_PASSWORD: ${{ secrets.APP_KEYSTORE_PASSWORD }}
+        APP_KEYSTORE_ALIAS: ${{ secrets.APP_KEYSTORE_ALIAS }}
+        APP_KEY_PASSWORD: ${{ secrets.APP_KEY_PASSWORD }}
+      run: |
+        if [ -n "$APP_KEYSTORE_BASE64" ]; then
+          printf '%s' "$APP_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/android_keystore.jks"
+          {
+            echo "SIGNING_STORE_FILE=$RUNNER_TEMP/android_keystore.jks"
+            echo "SIGNING_STORE_PASSWORD=$APP_KEYSTORE_PASSWORD"
+            echo "SIGNING_KEY_ALIAS=$APP_KEYSTORE_ALIAS"
+            echo "SIGNING_KEY_PASSWORD=$APP_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+          echo "mode=secret" >> "$GITHUB_OUTPUT"
+          echo "使用仓库 secrets 中的固定签名（与 Prerelease/Latest 入口同一把）。"
+        else
+          # PKCS12 格式要求私钥密码和 keystore 密码相同，否则签名器打不开私钥
+          keytool -genkeypair -keystore "$RUNNER_TEMP/android_keystore.jks" \
+            -alias gongcun -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass gongcun-store -keypass gongcun-store \
+            -dname "CN=v2rayNG-GongCun, O=GongCun, C=US" -storetype PKCS12
+          {
+            echo "SIGNING_STORE_FILE=$RUNNER_TEMP/android_keystore.jks"
+            echo "SIGNING_STORE_PASSWORD=gongcun-store"
+            echo "SIGNING_KEY_ALIAS=gongcun"
+            echo "SIGNING_KEY_PASSWORD=gongcun-store"
+          } >> "$GITHUB_ENV"
+          echo "mode=generated" >> "$GITHUB_OUTPUT"
+          echo "::warning::未配置 APP_KEYSTORE_* secrets，本次用临时签名！请下载 BACKUP 工件保存 keystore 并建好 secrets，详见 docs/GONGCUN_BUILD.md。临时签名的 APK 不要用来长期覆盖升级。"
+        fi
+
+    - name: 【15】编译 arm64-v8a 正式版 APK
+      run: |
+        cd ${{ github.workspace }}/V2rayNG
+        echo "sdk.dir=${ANDROID_HOME}" > local.properties
+        chmod 755 gradlew
+        set +e
+        {
+          ./gradlew licenseFdroidReleaseReport -PNDK_VERSION="$NDK_VERSION" &&
+          ./gradlew assemblePlaystoreRelease \
+            -PABI_FILTERS=arm64-v8a \
+            -PNDK_VERSION="$NDK_VERSION" \
+            -Pandroid.injected.signing.store.file="$SIGNING_STORE_FILE" \
+            -Pandroid.injected.signing.store.password="$SIGNING_STORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$SIGNING_KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$SIGNING_KEY_PASSWORD"
+        } 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+        code=${PIPESTATUS[0]}
+        set -e
+        if [ "$code" -ne 0 ]; then
+          # 失败时把关键报错行打成 annotation（API 可读），再附日志尾部
+          sed -i 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/gradle.log" || true
+          grep -E 'FAILURE:|BUILD FAILED|What went wrong|Execution failed|error:|e: |Caused by:|FAILED' \
+            "$RUNNER_TEMP/gradle.log" | tail -40 | \
+            while IFS= read -r line; do echo "::error::${line:0:300}"; done || true
+          echo "----- gradle.log 尾部 -----"
+          tail -80 "$RUNNER_TEMP/gradle.log"
+        fi
+        exit "$code"
+
+    - name: 【16】失败时上传构建日志（方便排查）
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: gradle-build-log-custom
+        path: ${{ runner.temp }}/gradle.log
+        retention-days: 14
+
+    # ------------------------------------------------------------
+    # 【17】校验成品：包名必须与你填的完全一致、三种原生库齐全、签名信息输出
+    # ------------------------------------------------------------
+    - name: 【17】校验 APK（包名/原生库/签名）
+      env:
+        PARAM_PACKAGE: ${{ steps.param.outputs.package_name }}
+      run: |
+        APK=$(find "${{ github.workspace }}/V2rayNG/app/build/outputs/apk" -name '*.apk' | head -n 1)
+        echo "构建产物：$APK"
+        ls -lh "$APK"
+        BADGE1=$("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$APK" | head -n 1)
+        echo "badging：$BADGE1"
+        case "$BADGE1" in
+          *"name='${PARAM_PACKAGE}'"*) echo "包名校验通过：$PARAM_PACKAGE" ;;
+          *) echo "::error::包名不符！期望 $PARAM_PACKAGE，实际从 APK 读到：$BADGE1"; exit 1 ;;
+        esac
+        echo "::notice::BADGING: $BADGE1"
+        echo "--- 原生库（三种都必须齐） ---"
+        unzip -l "$APK" | grep -E 'lib/arm64-v8a/(libhev-socks5-tunnel|libhevsockstun|libgojni)\.so'
+        echo "--- 签名证书（同包名覆盖升级必须与上一版一致） ---"
+        "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$APK" | head -n 5
+        echo "::notice::CERT: $("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$APK" | grep -E 'SHA-256' | head -n 1)"
+
+    # ------------------------------------------------------------
+    # 【18】生成文件名：包含显示版本 + 包名 + 桌面名称，多版本一眼可辨
+    # ------------------------------------------------------------
+    - name: 【18】生成带参数的 APK 文件名
+      id: ver
+      env:
+        PARAM_VERSION_NAME: ${{ steps.param.outputs.version_name }}
+        PARAM_PACKAGE: ${{ steps.param.outputs.package_name }}
+        PARAM_LABEL: ${{ steps.param.outputs.app_label }}
+      run: |
+        LABEL_FS=$(printf %s "$PARAM_LABEL" | tr ' ' '_')
+        APK_NAME="v2rayNG-GongCun-v${PARAM_VERSION_NAME}-${PARAM_PACKAGE}-${LABEL_FS}-arm64-v8a.apk"
+        if [ "$(printf %s "$APK_NAME" | wc -c)" -gt 220 ]; then
+          echo "::error::生成的 APK 文件名过长（>220字节），请缩短桌面名称或包名：$APK_NAME"; exit 1
+        fi
+        mkdir -p "$RUNNER_TEMP/dist"
+        SRC=$(find "${{ github.workspace }}/V2rayNG/app/build/outputs/apk/playstore/release" -name '*.apk' | head -n 1)
+        cp "$SRC" "$RUNNER_TEMP/dist/$APK_NAME"
+        {
+          echo "apk_name=$APK_NAME"
+          echo "artifact_name=${APK_NAME%.apk}"
+        } >> "$GITHUB_OUTPUT"
+        echo "已制备：$APK_NAME（源文件 $(basename "$SRC")）"
+
+    - name: 【19】上传构建产物（工件，zip 内是带参数命名的 APK）
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.ver.outputs.artifact_name }}
+        path: ${{ runner.temp }}/dist/${{ steps.ver.outputs.apk_name }}
+        retention-days: 30
+
+    - name: 【20】临时签名时才上传 keystore 备份（正常用 secrets 时不会执行）
+      if: always() && steps.signing.outputs.mode == 'generated'
+      uses: actions/upload-artifact@v7
+      with:
+        name: gongcun-signing-keystore-BACKUP
+        path: ${{ runner.temp }}/android_keystore.jks
+        retention-days: 90
+
+  # ------------------------------------------------------------
+  # 【发布】把 APK 作为直链资产发 prerelease（自定义构建不占用 latest 正式位）。
+  # 默认标签 custom-<包名>-v<版本>：同参数重跑覆盖同名资产，不同参数各一份、
+  # 在 Releases 列表里并存。填 release_tag 可改成你的标签。
+  # ------------------------------------------------------------
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: 【发布1】下载本次构建的 APK 工件
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: release-apk
+
+      - name: 【发布2】发布 prerelease（直链 APK，免解压）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || format('custom-{0}-v{1}', needs.build.outputs.package_name, needs.build.outputs.version_name) }}
+          name: GongCun自定义 ${{ needs.build.outputs.package_name }}
+          body: |
+            自定义多共存构建（arm64-v8a，仅 arm64 机型）。
+            - 包名：${{ needs.build.outputs.package_name }}
+            - 桌面名称：${{ needs.build.outputs.app_label }}
+            - 显示版本：${{ needs.build.outputs.version_name }}
+            - 安装版本号：${{ needs.build.outputs.final_code }}
+            下方 .apk 为直链下载（免解压）。同一包名再次构建时请复用相同包名，
+            且安装版本号必须大于已装版本才能覆盖升级；随机包名每次都是新 app。
+          prerelease: true
+          files: release-apk/*.apk
+          fail_on_unmatched_files: true
