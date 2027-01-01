@@ -1,0 +1,26 @@
+name: Build GongCun (Prerelease)
+
+# Entry point A (choose this one): builds the GongCun arm64-v8a APK and
+# publishes it as a GitHub PRERELEASE (rolling tag v<version>-gongcun by
+# default). Use for testing / preview builds. The real build logic lives in
+# build-gongcun-core.yml (reusable), shared with the Latest entry point.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional custom prerelease tag (e.g. v2.4.10-gongcun1). Leave empty for the rolling v<version>-gongcun tag.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-gongcun-core.yml
+    with:
+      release_mode: prerelease
+      release_tag: ${{ inputs.release_tag }}

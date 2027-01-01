@@ -57,7 +57,7 @@ Android 覆盖安装要求：包名相同 + 签名证书相同（且 versionCode
 
 首次设置（二选一）：
 
-- 方法 A（省事）：直接运行一次「Build GongCun (arm64-v8a)」工作流。它发现没有
+- 方法 A（省事）：直接运行一次「Build GongCun (Prerelease)」工作流。它发现没有
   secrets 时会生成一个 keystore 完成本次构建，并上传工件
   `gongcun-signing-keystore-BACKUP`。下载里面的 `android_keystore.jks`，
   按下表建好 4 个 secrets（密码：store=`gongcun-store`，key=`gongcun-store`，
@@ -80,11 +80,16 @@ Android 覆盖安装要求：包名相同 + 签名证书相同（且 versionCode
 > fork 第一次用 Actions 时，Actions 页面可能要求先点启用。
 
 1. （同步上游后）确认本 fork 的 master 是最新上游代码（见下一节）。
-2. GitHub 仓库 → Actions → 「Build GongCun (arm64-v8a)」→ Run workflow。
-3. 构建完成后下载工件 `v2rayNG-GongCun-arm64-v8a`，解压得到 APK，
-   直接安装即覆盖上一版 GongCun（原版 `com.v2ray.ang` 不受影响）。
-4. 可选：Run workflow 时填写 `release_tag`（如 `v2.4.10-gongcun1`），
-   会同时发一个 GitHub prerelease 附带 APK。
+2. GitHub 仓库 → Actions → 二选一运行：
+   - 「Build GongCun (Prerelease)」：发 prerelease（测试/预览用）；
+   - 「Build GongCun (Latest)」：发正式 release 并标记为 latest（日常用）。
+   两个入口共用同一份核心逻辑（`build-gongcun-core.yml`）、同一包名、
+   同一固定签名和同一 versionCode 规则，两个渠道的 APK 可以互相覆盖安装。
+3. 构建完成后在仓库的 Releases 里找到 `v<版本>-gongcun`，下载直链 APK
+   （`v2rayNG-GongCun-v<版本>-arm64-v8a.apk`，免解压）覆盖安装即可
+   （原版 `com.v2ray.ang` 不受影响）；Actions 工件是同名 zip 备份。
+4. 可选：Run workflow 时填写 `release_tag`（如 `v2.4.10-gongcun1`）用自定义
+   tag 发布；留空则使用滚动 tag `v<版本>-gongcun`，同版本重跑覆盖同名资产。
 
 ## 手动同步上游代码
 

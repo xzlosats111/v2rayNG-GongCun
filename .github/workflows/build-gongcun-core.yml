@@ -1,5 +1,9 @@
-name: Build GongCun (arm64-v8a)
+name: Build GongCun Core (reusable)
 
+# Reusable core behind the two selectable entry workflows:
+#   build-gongcun-prerelease.yml  -> release_mode=prerelease
+#   build-gongcun-latest.yml      -> release_mode=latest (full release)
+# This file has no workflow_dispatch trigger of its own.
 # Fork-only workflow: builds upstream v2rayNG (after a manual upstream sync)
 # as a second, co-installable app:
 #   applicationId  com.v2ray.ang.gongcun   (original: com.v2ray.ang)
@@ -16,12 +20,17 @@ name: Build GongCun (arm64-v8a)
 # them there, bump them here too (the patch script does not touch this file).
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
+      release_mode:
+        description: 'prerelease = publish as prerelease; latest = publish as full/latest release.'
+        required: true
+        type: string
       release_tag:
-        description: 'Optional custom prerelease tag (e.g. v2.4.10-gongcun1). Leave empty to publish the APK under the rolling v<version>-gongcun tag instead.'
+        description: 'Optional custom release tag (e.g. v2.4.10-gongcun1). Empty = rolling v<version>-gongcun tag.'
         required: false
         type: string
+        default: ''
 
 permissions:
   contents: read
@@ -188,10 +197,15 @@ jobs:
         echo "Built APK: $APK"
         ls -lh "$APK"
         "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$APK" | head -n 3
+        # Notices surface as job annotations, readable via the check-runs API,
+        # so package/signature identity can be compared across builds (e.g.
+        # prerelease vs latest overwrite-compatibility) without raw logs.
+        echo "::notice::BADGING: $("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$APK" | head -n 1)"
         echo "--- native libraries (must list all three) ---"
         unzip -l "$APK" | grep -E 'lib/arm64-v8a/(libhev-socks5-tunnel|libhevsockstun|libgojni)\.so'
         echo "--- signing certificate (must stay identical across builds) ---"
         "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$APK" | head -n 5
+        echo "::notice::CERT: $("$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$APK" | grep -E 'SHA-256' | head -n 1)"
 
     - name: Prepare versioned APK filename
       id: ver
@@ -243,14 +257,16 @@ jobs:
           name: ${{ needs.build.outputs.artifact_name }}
           path: release-apk
 
-      - name: Publish prerelease with direct APK
+      - name: Publish release with direct APK
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || format('v{0}-gongcun', needs.build.outputs.version) }}
           name: v2rayNG-GongCun ${{ inputs.release_tag != '' && inputs.release_tag || format('v{0}-gongcun', needs.build.outputs.version) }}
           body: |
             Co-existing build (com.v2ray.ang.gongcun), arm64-v8a only.
-            The .apk asset below is a direct download - no unzip needed. It installs alongside the original v2rayNG (com.v2ray.ang) and can be overwrite-updated by later GongCun builds (fixed signing).
-          prerelease: true
+            Channel: ${{ inputs.release_mode }}
+            The .apk asset below is a direct download - no unzip needed. It installs alongside the original v2rayNG (com.v2ray.ang) and can be overwrite-updated by later GongCun builds (fixed signing), regardless of channel.
+          prerelease: ${{ inputs.release_mode != 'latest' }}
+          make_latest: ${{ inputs.release_mode == 'latest' }}
           files: release-apk/*.apk
           fail_on_unmatched_files: true
