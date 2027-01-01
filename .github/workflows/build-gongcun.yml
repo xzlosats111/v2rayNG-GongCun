@@ -124,15 +124,18 @@ jobs:
           echo "mode=secret" >> "$GITHUB_OUTPUT"
           echo "Using fixed signing keystore from repository secrets (APP_KEYSTORE_*)."
         else
+          # PKCS12 requires the key password to equal the store password:
+          # keytool silently uses the store password for the key entry, so a
+          # distinct -keypass would make the Android signer fail to unlock it.
           keytool -genkeypair -keystore "$RUNNER_TEMP/android_keystore.jks" \
             -alias gongcun -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass gongcun-store -keypass gongcun-key \
+            -storepass gongcun-store -keypass gongcun-store \
             -dname "CN=v2rayNG-GongCun, O=GongCun, C=US" -storetype PKCS12
           {
             echo "SIGNING_STORE_FILE=$RUNNER_TEMP/android_keystore.jks"
             echo "SIGNING_STORE_PASSWORD=gongcun-store"
             echo "SIGNING_KEY_ALIAS=gongcun"
-            echo "SIGNING_KEY_PASSWORD=gongcun-key"
+            echo "SIGNING_KEY_PASSWORD=gongcun-store"
           } >> "$GITHUB_ENV"
           echo "mode=generated" >> "$GITHUB_OUTPUT"
           echo "::warning::No APP_KEYSTORE_* secrets configured: generated a throwaway keystore for this run. Download the 'gongcun-signing-keystore-BACKUP' artifact, save it, and create the four signing secrets from it, otherwise the next build gets a NEW signature and cannot overwrite-install. See docs/GONGCUN_BUILD.md."
@@ -143,13 +146,38 @@ jobs:
         cd ${{ github.workspace }}/V2rayNG
         echo "sdk.dir=${ANDROID_HOME}" > local.properties
         chmod 755 gradlew
-        ./gradlew assemblePlaystoreRelease \
-          -PABI_FILTERS=arm64-v8a \
-          -PNDK_VERSION="$NDK_VERSION" \
-          -Pandroid.injected.signing.store.file="$SIGNING_STORE_FILE" \
-          -Pandroid.injected.signing.store.password="$SIGNING_STORE_PASSWORD" \
-          -Pandroid.injected.signing.key.alias="$SIGNING_KEY_ALIAS" \
-          -Pandroid.injected.signing.key.password="$SIGNING_KEY_PASSWORD"
+        set +e
+        {
+          ./gradlew licenseFdroidReleaseReport -PNDK_VERSION="$NDK_VERSION" &&
+          ./gradlew assemblePlaystoreRelease \
+            -PABI_FILTERS=arm64-v8a \
+            -PNDK_VERSION="$NDK_VERSION" \
+            -Pandroid.injected.signing.store.file="$SIGNING_STORE_FILE" \
+            -Pandroid.injected.signing.store.password="$SIGNING_STORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$SIGNING_KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$SIGNING_KEY_PASSWORD"
+        } 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+        code=${PIPESTATUS[0]}
+        set -e
+        if [ "$code" -ne 0 ]; then
+          # Surface the failure reason as job annotations (readable via the
+          # check-runs API) in addition to the raw log tail and artifact.
+          sed -i 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/gradle.log" || true
+          grep -E 'FAILURE:|BUILD FAILED|What went wrong|Execution failed|error:|e: |Caused by:|FAILED' \
+            "$RUNNER_TEMP/gradle.log" | tail -40 | \
+            while IFS= read -r line; do echo "::error::${line:0:300}"; done || true
+          echo "----- gradle.log tail -----"
+          tail -80 "$RUNNER_TEMP/gradle.log"
+        fi
+        exit "$code"
+
+    - name: Upload Gradle log on failure
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: gradle-build-log
+        path: ${{ runner.temp }}/gradle.log
+        retention-days: 14
 
     - name: Verify APK (package name, native libs, signature)
       run: |
@@ -170,7 +198,7 @@ jobs:
         retention-days: 30
 
     - name: Upload generated signing keystore (BACKUP - save it!)
-      if: steps.signing.outputs.mode == 'generated'
+      if: always() && steps.signing.outputs.mode == 'generated'
       uses: actions/upload-artifact@v7
       with:
         name: gongcun-signing-keystore-BACKUP

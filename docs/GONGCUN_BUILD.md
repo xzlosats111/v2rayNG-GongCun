@@ -53,14 +53,14 @@ Android 覆盖安装要求：包名相同 + 签名证书相同（且 versionCode
 | `APP_KEYSTORE_BASE64` | keystore 文件的 base64 |
 | `APP_KEYSTORE_PASSWORD` | keystore 密码 |
 | `APP_KEYSTORE_ALIAS` | 别名，如 `gongcun` |
-| `APP_KEY_PASSWORD` | 私钥密码 |
+| `APP_KEY_PASSWORD` | 私钥密码（PKCS12 格式须与 keystore 密码相同） |
 
 首次设置（二选一）：
 
 - 方法 A（省事）：直接运行一次「Build GongCun (arm64-v8a)」工作流。它发现没有
   secrets 时会生成一个 keystore 完成本次构建，并上传工件
   `gongcun-signing-keystore-BACKUP`。下载里面的 `android_keystore.jks`，
-  按下表建好 4 个 secrets（密码：store=`gongcun-store`，key=`gongcun-key`，
+  按下表建好 4 个 secrets（密码：store=`gongcun-store`，key=`gongcun-store`，
   alias=`gongcun`），之后删除该备份工件。**没建 secrets 之前每次构建签名都不同，
   不能覆盖安装**，所以第一次装好后务必先补上 secrets 再发下一版。
 - 方法 B（本地生成）：在装有 JDK 的机器上运行
@@ -113,7 +113,7 @@ cd V2rayNG && ./gradlew assemblePlaystoreRelease -PABI_FILTERS=arm64-v8a \
   -Pandroid.injected.signing.store.file=../gongcun.jks \
   -Pandroid.injected.signing.store.password=gongcun-store \
   -Pandroid.injected.signing.key.alias=gongcun \
-  -Pandroid.injected.signing.key.password=gongcun-key
+  -Pandroid.injected.signing.key.password=gongcun-store
 ```
 
 注意：补丁脚本会直接改工作区文件，在本地仓库验证后请 `git checkout -- <Files>`
