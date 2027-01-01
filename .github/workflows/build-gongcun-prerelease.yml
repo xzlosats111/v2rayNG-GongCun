@@ -21,6 +21,9 @@ jobs:
     permissions:
       contents: write
     uses: ./.github/workflows/build-gongcun-core.yml
+    # Without this the called workflow sees empty secrets and would fall
+    # back to a throwaway signing key (breaking overwrite-install).
+    secrets: inherit
     with:
       release_mode: prerelease
       release_tag: ${{ inputs.release_tag }}
