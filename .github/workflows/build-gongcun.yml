@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional: also publish a GitHub prerelease with this tag (e.g. v2.4.10-gongcun1). Leave empty for artifact-only builds.'
+        description: 'Optional custom prerelease tag (e.g. v2.4.10-gongcun1). Leave empty to publish the APK under the rolling v<version>-gongcun tag instead.'
         required: false
         type: string
 
@@ -29,6 +29,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      artifact_name: ${{ steps.ver.outputs.artifact_name }}
     env:
       NDK_VERSION: '30.0.16248370'
 
@@ -190,11 +193,30 @@ jobs:
         echo "--- signing certificate (must stay identical across builds) ---"
         "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$APK" | head -n 5
 
+    - name: Prepare versioned APK filename
+      id: ver
+      run: |
+        VERSION=$(grep -oE 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' V2rayNG/app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+        if [ -z "$VERSION" ]; then
+          echo "::error::versionName not found in V2rayNG/app/build.gradle.kts"
+          exit 1
+        fi
+        APK_NAME="v2rayNG-GongCun-v${VERSION}-arm64-v8a.apk"
+        mkdir -p "$RUNNER_TEMP/dist"
+        SRC=$(find "${{ github.workspace }}/V2rayNG/app/build/outputs/apk/playstore/release" -name '*.apk' | head -n 1)
+        cp "$SRC" "$RUNNER_TEMP/dist/$APK_NAME"
+        {
+          echo "version=$VERSION"
+          echo "artifact_name=v2rayNG-GongCun-v${VERSION}-arm64-v8a"
+          echo "apk_name=$APK_NAME"
+        } >> "$GITHUB_OUTPUT"
+        echo "Prepared $APK_NAME (from $(basename "$SRC"))"
+
     - name: Upload arm64-v8a APK
       uses: actions/upload-artifact@v7
       with:
-        name: v2rayNG-GongCun-arm64-v8a
-        path: ${{ github.workspace }}/V2rayNG/app/build/outputs/apk/playstore/release/*.apk
+        name: ${{ steps.ver.outputs.artifact_name }}
+        path: ${{ runner.temp }}/dist/${{ steps.ver.outputs.apk_name }}
         retention-days: 30
 
     - name: Upload generated signing keystore (BACKUP - save it!)
@@ -205,10 +227,12 @@ jobs:
         path: ${{ runner.temp }}/android_keystore.jks
         retention-days: 90
 
+  # Publishes the APK as a direct release asset (no zip to unpack). Default
+  # tag rolls per upstream version (v<version>-gongcun); rebuilding the same
+  # version overwrites the same-named asset under that tag.
   release:
     needs: build
     runs-on: ubuntu-latest
-    if: inputs.release_tag != ''
     permissions:
       contents: write
 
@@ -216,13 +240,17 @@ jobs:
       - name: Download APK artifact
         uses: actions/download-artifact@v8
         with:
-          name: v2rayNG-GongCun-arm64-v8a
+          name: ${{ needs.build.outputs.artifact_name }}
           path: release-apk
 
-      - name: Publish prerelease
+      - name: Publish prerelease with direct APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag }}
-          name: v2rayNG-GongCun ${{ inputs.release_tag }}
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || format('v{0}-gongcun', needs.build.outputs.version) }}
+          name: v2rayNG-GongCun ${{ inputs.release_tag != '' && inputs.release_tag || format('v{0}-gongcun', needs.build.outputs.version) }}
+          body: |
+            Co-existing build (com.v2ray.ang.gongcun), arm64-v8a only.
+            The .apk asset below is a direct download - no unzip needed. It installs alongside the original v2rayNG (com.v2ray.ang) and can be overwrite-updated by later GongCun builds (fixed signing).
           prerelease: true
           files: release-apk/*.apk
+          fail_on_unmatched_files: true
